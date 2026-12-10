@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   statements. The module body now goes through the same expander as every other
   body, so a module whose imports cannot be resolved still contributes the data
   nodes of its local groupings.
+- **The compiled tree no longer depends on upsert order.** Two copies of the
+  same `(name, revision)` module can carry different content; the winner used
+  to be whichever copy was loaded first (or observed first by a batched read).
+  Selection is now deterministic — a clean copy beats a broken one, then the
+  smaller URL wins — and duplicate submodule copies are sorted the same way.
+  `tests/049_schema_order_independent.rs` compiles the same set in both orders
+  and compares the full tree.
 - **Multi-line double-quoted arguments fold per RFC 7950 §6.1.3.** The old
   argument reader kept the indentation of continuation lines, so every
   multi-line `description`/`contact`/`reference` carried the source indentation

@@ -1318,7 +1318,17 @@ fn classify_and_dedupe_phase<'a>(
             }
             Some(&j) => {
                 let keep = module_docs[j];
-                if !keep.parse_errors.is_empty() && y.parse_errors.is_empty() {
+                // Prefer a clean copy; among equally clean (or equally broken)
+                // copies prefer the smaller URL. Without that tie-break the
+                // winner would be whichever copy was loaded first, so the
+                // compiled library would depend on upsert order (and on
+                // parallel scheduling in a caller that batches reads).
+                let take = match (keep.parse_errors.is_empty(), y.parse_errors.is_empty()) {
+                    (true, false) => false,
+                    (false, true) => true,
+                    _ => y.url < keep.url,
+                };
+                if take {
                     warn_drop(keep);
                     best.insert(key, i);
                 } else {
@@ -1348,6 +1358,11 @@ fn attach_submodules_phase<'a>(
             .entry(s.name.as_ref().unwrap().as_str())
             .or_default()
             .push(s);
+    }
+    // Duplicate submodule copies would otherwise be picked in document order;
+    // sort each bucket so the folded content is independent of upsert order.
+    for docs in sub_by_name.values_mut() {
+        docs.sort_by(|a, b| a.url.cmp(&b.url));
     }
 
     let mut content_of: HashMap<String, Vec<&Yang>> = HashMap::new();
