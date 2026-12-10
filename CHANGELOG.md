@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A top-level `uses` instantiates its nodes.** Modules that put
+  `uses <local-grouping>;` at module level — the openconfig pattern — compiled
+  to an empty schema tree, because the top-level walk only accepted data-node
+  statements. The module body now goes through the same expander as every other
+  body, so a module whose imports cannot be resolved still contributes the data
+  nodes of its local groupings.
 - **Multi-line double-quoted arguments fold per RFC 7950 §6.1.3.** The old
   argument reader kept the indentation of continuation lines, so every
   multi-line `description`/`contact`/`reference` carried the source indentation

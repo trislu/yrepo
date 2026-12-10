@@ -547,25 +547,6 @@ fn node_kind(k: &StatementKind) -> Option<NodeKind> {
     })
 }
 
-fn is_top_level_stmt(k: &StatementKind) -> bool {
-    use StatementKind as S;
-    matches!(
-        k,
-        S::Container
-            | S::Leaf
-            | S::LeafList
-            | S::List
-            | S::Choice
-            | S::Anyxml
-            | S::Anydata
-            | S::Rpc
-            | S::Notification
-            | S::Action
-            | S::Input
-            | S::Output
-    )
-}
-
 fn is_body_child(k: &StatementKind) -> bool {
     use StatementKind as S;
     matches!(
@@ -641,19 +622,15 @@ fn build_module(
             }
         }
         if let Some(root) = doc.root() {
-            for stmt in &root.children {
-                if is_top_level_stmt(&stmt.kind) {
-                    let scope = Scope {
-                        module: Arc::from(name),
-                        ns: Arc::from(name),
-                        file: doc,
-                    };
-                    let id = expand_node(index, &mut arena, diags, &scope, None, stmt, &mut stack);
-                    if let Some(id) = id {
-                        top.push(id);
-                    }
-                }
-            }
+            let scope = Scope {
+                module: Arc::from(name),
+                ns: Arc::from(name),
+                file: doc,
+            };
+            // A module body is the same walk as any other body: a top-level
+            // `uses` (the openconfig pattern) instantiates nodes too.
+            let ids = expand_generic_body(index, &mut arena, diags, &scope, None, root, &mut stack);
+            top.extend(ids);
         }
     }
 
@@ -867,7 +844,7 @@ fn expand_node(
         NodeKind::Rpc | NodeKind::Action => {
             expand_rpc_action_body(index, arena, diags, scope, id, stmt, stack)
         }
-        _ => expand_generic_body(index, arena, diags, scope, id, stmt, stack),
+        _ => expand_generic_body(index, arena, diags, scope, Some(id), stmt, stack),
     };
     arena[id].children = child_ids;
     Some(id)
@@ -878,7 +855,7 @@ fn expand_generic_body(
     arena: &mut Vec<SchemaNode>,
     diags: &mut Vec<Diagnostic>,
     scope: &Scope,
-    parent: NodeId,
+    parent: Option<NodeId>,
     stmt: &Statement,
     stack: &mut Vec<GroupKey>,
 ) -> Vec<NodeId> {
@@ -890,7 +867,7 @@ fn expand_generic_body(
         if c.kind == StatementKind::Uses {
             let used = expand_uses(index, arena, diags, scope, parent, c, stack);
             ids.extend(used);
-        } else if let Some(id) = expand_node(index, arena, diags, scope, Some(parent), c, stack) {
+        } else if let Some(id) = expand_node(index, arena, diags, scope, parent, c, stack) {
             ids.push(id);
         }
     }
@@ -1051,7 +1028,7 @@ fn expand_uses(
     arena: &mut Vec<SchemaNode>,
     diags: &mut Vec<Diagnostic>,
     scope: &Scope,
-    parent: NodeId,
+    parent: Option<NodeId>,
     stmt: &Statement,
     stack: &mut Vec<GroupKey>,
 ) -> Vec<NodeId> {
@@ -1127,7 +1104,7 @@ fn expand_uses(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         memo.get(&memo_key)
-            .map(|tmpl| instantiate_run(arena, tmpl, Some(parent), &scope.ns))
+            .map(|tmpl| instantiate_run(arena, tmpl, parent, &scope.ns))
     };
     if let Some(created) = replay {
         stack.pop();
@@ -1158,9 +1135,7 @@ fn expand_uses(
                 c,
                 stack,
             ));
-        } else if let Some(id) =
-            expand_node(index, arena, diags, &inner_scope, Some(parent), c, stack)
-        {
+        } else if let Some(id) = expand_node(index, arena, diags, &inner_scope, parent, c, stack) {
             created.push(id);
         }
     }
@@ -1631,7 +1606,7 @@ fn apply_augments<'a>(
                 &mut rec.nodes,
                 diags,
                 &scope,
-                target_node,
+                Some(target_node),
                 stmt,
                 &mut stack,
             );
@@ -2524,7 +2499,7 @@ fn apply_uses_augment(
         ));
         return;
     };
-    let child_ids = expand_generic_body(index, arena, diags, scope, target, augment, stack);
+    let child_ids = expand_generic_body(index, arena, diags, scope, Some(target), augment, stack);
     arena[target].children.extend(child_ids);
 }
 
