@@ -8,7 +8,9 @@
 
 An [LSP](https://microsoft.github.io/language-server-protocol/)-friendly YANG
 schema toolkit (parse + resolved semantic model), written in Rust. Currently
-supports `*.yang` only.
+supports `*.yang` only. The parser is hand-written (scanner + recursive-descent
+statement parser, no tree-sitter dependency), with bounded recovery: one bad
+statement produces one `parse-error` and never swallows its siblings.
 
 ## Two entry points
 

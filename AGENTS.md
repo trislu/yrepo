@@ -7,6 +7,15 @@ and the `Library` snapshot.
 ## Build & test
 
 - Test **both** feature modes: `cargo test` and `cargo test --features parallel`.
+- **The hand-written scanner + recursive-descent parser (D21) is the only
+  parser.** `tree-sitter` and `tree-sitter-yang` are no longer dependencies;
+  `src/hand/lexer.rs` scans and `src/hand/parser.rs` builds the `ParsedDoc`
+  (statement tree + comments + raw tokens + parse errors) from the same scan.
+  A/B parity against the grammar was recorded before removal: 19 fixtures and
+  935 parse-clean corpus files matched on kind / argument / `span()` / children
+  and on the token stream, and the language server's highlight baseline reports
+  zero uncovered words (six previously invisible words now highlighted). History
+  and the gate's normalization rules: `netconf-language-server/docs/parser-recovery-feasibility.md` §7.
 - `Repository::set_text_light(true)` opts into memory-light parsing
   (description/reference/organization/contact dropped from the Statement tree
   and their quoted runs from tokens; schema semantics unchanged) —
@@ -19,15 +28,27 @@ and the `Library` snapshot.
 
 ## Dev/audit tools live in `examples/`
 
+`examples/tokens.rs` prints the raw token stream (kind, byte range, text) of
+one or more files — the first thing to run when a highlight, format or fold
+result needs explaining.
+`examples/statements.rs` prints the statement tree (keyword + logical argument)
+and `examples/schema.rs` the compiled, expanded schema tree (kind/name/base
+type/keys); both use `scripts/pyang`'s dump formats. `scripts/pyang/README.md`
+explains the independent pyang cross-check and records its results (826 files,
+zero statement-tree differences; 145 modules, zero schema-tree content
+differences at the time of writing), including the three bugs it found.
+`examples/schema --shuffle <seed>` randomizes the upsert order: the dump must not
+change (determinism; `tests/049_schema_order_independent.rs` pins it).
 `examples/{inspect,probe,perf}.rs` are yrepo-only tools. Build and run them
 **with the `parallel` feature** for representative numbers:
 
-```
+```text
 cargo build --release --features parallel --examples
 target/release/examples/inspect <dir>          # whole-tree diagnostic histogram
 target/release/examples/probe <file…>          # per-file diagnostics + context
 target/release/examples/perf [--repeat N] [--csv f.csv] <dir…>  # time + CPU + RSS
 ```
+
 `examples/memstep.rs` is the stepwise NON-parallel memory probe: upserts one
 file at a time, logs RSS/VmHWM every `--log-every` files with optional
 `--sleep-ms` waterline observation and periodic `--compile-every` compiles,
@@ -54,18 +75,20 @@ duplication vs whole-source retention (rope-range redesign decisions).
 
 Corpus: an explicit input — the workflow never assumes where it lives. Pass
 `--corpus DIR` to `scripts/audit.sh` or set `YANG_CORPUS` (see the workspace
-root `AGENTS.md` for the machine-local example). Baselines below are for the
-YangModels `yang` tree (**2143 files / ~30.5 MB**), release build, `parallel`
-feature (2026-09-06):
+root `AGENTS.md` for the machine-local example). Numbers below are from the
+hand parser (D21), release build, sequential and `--features parallel`
+(2026-12-09), on the local 629-file corpus
+(`netconf-tech-stack/.cache/repos`):
 
 | tool | result |
 | --- | --- |
-| `inspect` | ~0.45–0.6 s; **1540** diagnostics (1219 errors / 321 warnings) with the local tree-sitter-yang grammar fixes (all unpublished; released 0.3.0 grammar: 2984) — top: augment-target-not-found 447, unresolved-grouping 301, duplicate-module 278 (warnings), unresolved-typedef 193, unresolved-identity 18, parse-error 58, duplicate-node 23, unresolved-leafref-path 100, unresolved-import 47, not-a-yang-document 39, unresolved-prefix 22, key-leaf-not-found 9, list-without-key 4 (warnings) |
-| `perf` (single) | ~0.45–0.65 s wall / ~3.8–4.5 s CPU; RSS ~3 MB → **~721 MB peak** (VmHWM) |
+| `inspect` | 0.043 s; **435** diagnostics (300 errors / 135 warnings) — top: deviation-target-not-found 193, duplicate-module 135 (warnings), augment-target-not-found 72, parse-error 24, unresolved-prefix 3, unresolved-typedef 3, unresolved-grouping 2; **0** whole-file collapses, **0** parse diagnostics longer than 200 B |
+| `perf` | sequential: 3 runs in 0.145 s (≈0.048 s/run), CPU 0.140 s, peak RSS ~60 MB; `--features parallel`: 3 runs in 0.056 s (≈0.019 s/run), CPU 0.240 s, peak RSS ~70 MB — same 3.3 MB corpus, release build |
 
 Treat these as a regression guard: if parse/compile/retention changes move time
-or RSS significantly, re-check with `perf` and keep the CSV. Peak RSS is driven
-by per-document tree-sitter CST retention — the current biggest lever.
+or RSS significantly, re-check with `perf` and keep the CSV. The 2026-09-06
+YangModels numbers (2143 files, ~0.45–0.6 s, ~721 MB peak) predate the flip and
+were dominated by tree-sitter CST retention, which no longer exists.
 
 ## Conventions
 
@@ -100,9 +123,10 @@ by per-document tree-sitter CST retention — the current biggest lever.
   `github-release.yml` creates the GitHub release. The agent may create the
   local tag; the human pushes it. `cargo publish --dry-run` is for validation
   only.
-- Parser behavior changes belong in `tree-sitter-yang`: fix `grammar.js` there
-  and regenerate (use the `parser-regen` skill; never hand-edit `parser.c`),
-  then patch `yrepo` to the fixed grammar and bump the dependency.
+- YANG parser behavior changes belong in `src/hand/`: `lexer.rs` (scan) and
+  `parser.rs` (statement tree, tokens, comments, recovery). `tree-sitter-yang`
+  is a separate published grammar for its own query consumers; `yrepo` no
+  longer depends on it, and the dependency must not come back.
 - Name-based (prefixed) references — unversioned imports, typedef/identity
   bases, prefixed `type` refs — resolve to the HIGHEST revision of a module
   (canonical-latest); an import pinned with `revision-date` resolves to that
@@ -114,36 +138,16 @@ by per-document tree-sitter CST retention — the current biggest lever.
   Augment/deviation target paths are resolved from the DECLARING instance's
   prefix map and import pins, so a pinned import augments the pinned
   revision's tree (`022_augment_pinned_revision.rs`).
-- The local `[patch.crates-io]` override pointing `tree-sitter-yang` at
-  `../tree-sitter-yang` is a TEMPORARY dev convenience — never commit it;
-  remove it once the grammar fixes are version-bumped and published, then
-  switch `yrepo` to the released `tree-sitter-yang` version.
 - Sync README / CHANGELOG / docs/architecture.md whenever behavior or the API
   changes.
-- Grammar fixes in progress (unpublished; released 0.3.0 grammar: 2984):
-  `max-elements unbounded;` parses again (`038_max_elements.rs`), unknown/vendor
-  extension statements accept bare symbol arguments such as `m^-X`
-  (`039_vendor_symbol_arg.rs`), the `units` statement accepts bare symbol
-  arguments such as `meter^2.second-1` (`040_units_symbol_arg.rs`; cleared all
-  IEEE 1906.1 modules), `enum` names accept bare strings with symbols such as
-  `n+1` (`041_enum_bare_symbol_name.rs`; cleared coms-core, routing-types,
-  igmp-mld, iana-* registry modules), the `default` statement accepts bare
-  symbol arguments such as `00:00:15.0` or `syslogtypes:local7`
-  (`042_default_symbol_arg.rs`; cleared ietf-netconf-time, ietf-syslog), and
-  double-quoted strings accept arbitrary backslash escapes (`\*`, `\S`, `\.`,
-  `043_escape_sequences.rs`; cleared ietf-netconf-acm, ietf-ipfix-psamp,
-  DRAFT ietf-isis), and concatenated/trailing-whitespace `key`/`unique`
-  arguments parse as opaque quoted strings (`047_key_unique_concat.rs`,
-  grammar-side), and `range`/`length` concatenated quoted arguments parse
-  as opaque strings too (`048_range_length_concat.rs`, grammar-side) — the latter unblocked whole-module collapses that cascaded
-  not-a-yang-document and unresolved-import/grouping/augment noise. All are
-  wired into yrepo via the local `[patch.crates-io]` override — keep that
-  patch until the fixes are version-bumped/published.
-  Residual corpus parse-errors (~60) are overwhelmingly content artifacts in
-  `experimental/ietf-extracted-YANG-modules` — corrupted extraction text
-  (unterminated or embedded quotes, orphan statements, MIB transcripts) and
-  placeholder modules — not valid-YANG grammar gaps; sample drills confirm
-  quote corruption rather than new constructs. See the `issue-hunter` skill.
+- Historical grammar edge cases (bare symbol arguments, `enum n+1`, `default
+  00:00:15.0`, `max-elements unbounded`, concatenated `key`/`unique` and
+  `range`/`length`) are now covered by the hand parser and their regression
+  tests (`tests/038`–`tests/048`), plus the parser's own fixture corpus in
+  `src/hand/parser.rs`. Residual corpus parse-errors (~24 on the local corpus)
+  are overwhelmingly corrupted extraction text in
+  `experimental/ietf-extracted-YANG-modules`, not grammar gaps; see the
+  `issue-hunter` skill.
 
 ## Workflow skills
 

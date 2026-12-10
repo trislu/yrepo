@@ -8,7 +8,7 @@
 > identifiers, quoted strings, numbers, booleans and `+` operators — as a
 > superset of comments, ready to feed LSP semantic tokens/highlighting (§7,
 > D15). Integration tests (`tests/NNN_*.rs`) and unit tests pass.
-> Decisions are recorded in the [decision log](#decision-log) (D1–D20).
+> Decisions are recorded in the [decision log](#8-decision-log) (D1–D21).
 >
 > v1.5 indexes `extension`/`feature` **symbols** (§7, D16): a module exposes
 > them and a `prefix:name` usage resolves through the import to the definition
@@ -141,8 +141,10 @@ src/
   lib.rs       facade + re-exports: Repository, Outcome, Library, diagnostics,
                schema types (public API)
   text.rs      Text: raw source + line/offset access
-  syntax.rs    syntax layer: tree-sitter CST, Statement tree, logical
-               Argument, caret tokens  [the only tree-sitter code, D2]
+  syntax.rs    syntax layer: Statement tree, comments, tokens, parse errors,
+               logical Argument, caret tokens (types + entry points)
+  hand/        the YANG parser: scanner (lexer.rs) + recursive-descent
+               statement parser (parser.rs), D21
   yang.rs      Yang: syntactic per-doc model + header extraction
   compile.rs   compiler: classification, submodule attach, symbol scan,
                effective-tree expansion, augment/deviation, validation
@@ -260,7 +262,7 @@ netconf-language-server tracks it as D31.
 | # | decision |
 | --- | --- |
 | D1 | Layered types internally; public v1 surface = `Repository` (doc mgmt + `compile`) and `Library` (queries). `Text`/`Yang` are `pub(crate)`. |
-| D2 | Keep **tree-sitter** (external grammar) as the CST provider behind the syntax layer; it is the only tree-sitter-dependent code. |
+| D2 | ~~Keep **tree-sitter** (external grammar) as the CST provider behind the syntax layer.~~ Superseded by D21: the layer is now the hand-written scanner + parser, and `tree-sitter`/`tree-sitter-yang` are no longer dependencies. |
 | D3 | User-content problems are always `Diagnostic`s, never `Err`; `Result` is reserved for programmer/invariant errors. |
 | D4 | v1 semantic scope: data nodes + rpc/action/notification + typedef/type + grouping/uses + identity + augment + deviation, **and** resolution of augment/refine/deviation target schema-nodeids (for goto/hover) incl. `+`-concatenated logical `Argument`s. |
 | D5 | Whole-workspace recompile in v1; pipeline shaped so per-doc caching/dirty-set can be added later. |
@@ -279,6 +281,7 @@ netconf-language-server tracks it as D31.
 | D18 | **Instance-data queries.** Every node exposes its **instance module** — the module whose namespace owns it in an instance document; equal to `origin_module` except for nodes instantiated from a cross-module grouping via `uses`, where it is the *using* module (RFC 7950 §7.13). `ModuleRecord::data_children`/`data_child` give the instance-visible children through `choice`/`case` wrappers (data path ≠ schema path); an `rpc`/`action`'s body is reached via `rpc_input`/`rpc_output` (always present). `Library::modules_by_namespace` maps an XML element namespace to modules (several may share one); `Library::schema_nodeid` renders the canonical wrapper-inclusive absolute nodeid, segments prefixed by their instance module. Backs the sibling netconf-language-server's instance mapping (its D29/D30). |
 | D19 | **Leaf value typing + semantic `identityref`.** The compiler captures a `type` statement's facets on the leaf **and** each typedef (`TypeFacets`); `Library::value_type` reduces a leaf/leaf-list type through the typedef chain to a scalar `ValueType`, accumulating `length`/`pattern`/`range`, `enum`/`bit` members (most-derived wins), `leafref` `path`, and the `identityref` `base`. `union` is classified but never *checked* (RFC 7950 §9.12). `Library::check_identityref` gives semantic membership (`IdentityStatus`). yrepo captures/exposes; *enforcement* is the consumer's (netconf-language-server D31). |
 | D20 | **Optional parallelism stays order-transparent.** Parsing and the per-module compile phases are embarrassingly parallel, so they run under rayon behind the `parallel` cargo feature (default off, so the published crate's dependency tree stays lean): `Repository::upsert_many_files` reads and parses a whole batch of files off-thread (one file in memory at a time), and `compile` runs symbol scan / effective-tree expansion / the light validation passes per module in parallel — but only where each unit is independent (no shared mutable state). Cross-module work (submodule folding, the augment/deviation fixpoint) stays sequential. All parallel maps preserve input (document/module) order and per-module diagnostics are re-appended in that same order, so the `Library` and its diagnostics are identical to the sequential pipeline (regression: `tests/015_parallel.rs::files_batch_matches_sequential_semantics`). No explicit queue or lock is introduced: each rayon task builds its own tree-sitter `Parser` (a `Parser` is not shareable, while tree-sitter `Tree`/`Parser`/`Node` are `Send + Sync`, verified against 0.26.x), rayon's work-stealing deque schedules the tasks, and ordered `collect` restores order. Determinism is preserved by discipline rather than by an ordered map: every `HashMap` in the crate is lookup-only — none is iterated to produce public output — and symbol lists are sorted at the `ModuleRecord` boundary, so no `IndexMap` dependency was needed (D20 rationale for "HashMap is unordered": true but irrelevant here). |
+| D21 | **Replace `tree-sitter-yang` with a hand-written scanner + recursive-descent statement parser inside `syntax.rs`.** Decided 2026-12-09 (Option B/F of the feasibility study in `netconf-language-server/docs/parser-recovery-feasibility.md`), **implemented and flipped: tree-sitter and `tree-sitter-yang` are no longer dependencies**. Two drivers: (1) recovery becomes author-steered — one `ParseError` per bad statement, then synchronise to the next `;` or brace at the same nesting level, so a malformed statement never consumes a sibling, the module header, or the rest of the file, a bound tree-sitter's GLR cost model cannot express; (2) a vendor-extension (`unknown_stmt`) body parses into statements instead of one opaque `_brace_balanced` text run, because the language server must read into it (`netconf-language-server` D32–D34, `docs/vendor-extensions.md`). The CST-dropped, whole-document, non-incremental contract of `syntax.rs` is unchanged; `tree-sitter-yang` stays published for its native `.scm` consumers. Acceptance evidence recorded before the grammar was removed: 603 + 332 parse-clean corpus files plus the 19 fixtures matched the tree-sitter `ParsedDoc` on kind / argument / `span()` / child count and on the token stream (modulo the grammar's own defects: hidden-rule argument loss, layout whitespace, invented `+` fragments, and the intended `Unknown`-body structuring); the corpus diagnostic histogram is unchanged except for improved recovery (0 whole-file collapses, 0 full-document parse ranges); the language-server highlight corpus reports the same zero uncovered words, with six words that tree-sitter could not see now highlighted. |
 
 The audit decisions referenced by code comments and tests (`A2`, `A5`, `A6`)
 are recorded here under their original labels so those references stay valid:
