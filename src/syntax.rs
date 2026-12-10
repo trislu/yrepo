@@ -1,30 +1,16 @@
-//! Syntax layer: the only place that touches tree-sitter ([D2]).
+//! Syntax layer: the document model the rest of the crate consumes.
 //!
-//! We parse a document into a `ParsedDoc` that owns the raw CST (`Tree`) and a
-//! derived, tree-sitter-independent `Statement` tree. The `Statement` tree is
-//! what every downstream layer consumes; the raw `Tree` is kept for
-//! positional (caret) queries.
+//! A document is parsed by the hand-written scanner + recursive-descent parser
+//! (`src/hand/`, [D21]) into a [`ParsedDoc`] that owns the source [`Text`] and
+//! the derived [`Statement`] tree, comments, the raw token stream and the
+//! parse errors. Every downstream layer consumes those views; no tree-sitter
+//! types appear here any more.
 //!
-//! [D2]: see `docs/architecture.md` decision log.
+//! [D21]: see `docs/architecture.md` decision log.
 
-use std::collections::HashSet;
 use std::ops::Range;
-use std::sync::Arc;
-
-use tree_sitter::{Node, Parser};
 
 use crate::text::Text;
-
-/// Re-exported so callers do not need to depend on tree-sitter types.
-pub use tree_sitter_yang::LANGUAGE;
-
-pub(crate) fn new_parser() -> Parser {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&LANGUAGE.into())
-        .expect("tree-sitter-yang grammar is valid");
-    parser
-}
 
 /// The YANG keyword (statement) a node represents.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -527,11 +513,7 @@ pub(crate) fn parse(source: String) -> ParsedDoc {
     parse_with(source, ParseMode::Full)
 }
 
-/// Like [`parse`], but with `light` set the Statement tree skips the pure-text
-/// statements (description/reference/organization/contact) and the token
-/// stream drops their quoted-string runs. Text-light documents are much
-/// lighter to retain while every schema/LSP feature behaves identically;
-/// default OFF (opt-in, e.g. giant-workspace catalog+closure serving).
+/// Parse with the light option: prose-only statements are dropped.
 pub(crate) fn parse_opt(source: String, light: bool) -> ParsedDoc {
     parse_with(
         source,
@@ -543,463 +525,204 @@ pub(crate) fn parse_opt(source: String, light: bool) -> ParsedDoc {
     )
 }
 
+/// Parse one document in `mode`.
 pub(crate) fn parse_with(source: String, mode: ParseMode) -> ParsedDoc {
-    let text = Text::new(Arc::from(source.as_str()));
-    let mut parser = new_parser();
-    // The raw CST is only needed while the views below are extracted; the
-    // Statement/comments/tokens/parse-error views retain everything later
-    // phases and the language server consume. Dropping the Tree here removes
-    // the largest per-document retention (a whole tree-sitter CST per doc).
-    let tree = parser
-        .parse(&source, None)
-        .expect("tree-sitter parse yields a tree");
-
-    if mode == ParseMode::HeaderOnly || mode == ParseMode::Summary {
-        // Catalog/summary scan: only the root + header statements survive; no
-        // comments, tokens or errors are collected. `has_error` is an O(1)
-        // subtree flag and equals "an ERROR/MISSING node exists". Summary mode
-        // additionally records the root's direct top-level data/rpc/
-        // notification names from the transient CST.
-        let root_node = tree.root_node();
-        let parse_ok = !root_node.has_error();
-        let top = find_top_module(root_node);
-        let summary = (mode == ParseMode::Summary).then(|| {
-            top.map(|n| scan_summary_names(n, &text))
-                .unwrap_or_default()
-        });
-        let root = top.map(|n| build_header_statement(n, &text));
-        drop(tree);
-        return ParsedDoc {
-            text,
-            root,
-            comments: Vec::new(),
-            tokens: Vec::new(),
-            parse_errors: Vec::new(),
-            parse_ok,
-            summary,
-        };
-    }
-
-    let parse_errors = collect_errors(tree.root_node(), &text);
-    let parse_ok = parse_errors.is_empty();
-    let comments = collect_comments(tree.root_node(), &text);
-    let light = mode == ParseMode::Light;
-    let excluded = if light {
-        text_statement_ranges(tree.root_node())
-    } else {
-        Vec::new()
-    };
-    let mut tokens = collect_tokens(tree.root_node(), &text);
-    let root = find_top_module(tree.root_node()).map(|n| build_statement(n, &text, light));
-    if light {
-        // Text-light retention model: drop the prose-only quoted runs. Keep
-        // the fragment augmentation off too — nothing highlights light views.
-        tokens.retain(|t| !excluded.iter().any(|r| r.contains(&t.range.start)));
-    } else {
-        // Full documents: recover quoted fragments the CST-leaf walk missed
-        // (hidden-token pieces of concatenated arguments).
-        augment_quoted_fragments(&root, &text, &mut tokens);
-    }
-    drop(tree);
-    ParsedDoc {
-        text,
-        root,
-        comments,
-        tokens,
-        parse_errors,
-        parse_ok,
-        summary: None,
-    }
+    crate::hand::parser::parse_document(source, mode)
 }
 
-/// Find the `module_stmt`/`submodule_stmt` node, descending through an
-/// optional grammar wrapper (e.g. a top-level `yang` node).
-fn find_top_module(node: Node) -> Option<Node> {
-    match node.kind() {
-        "module_stmt" | "submodule_stmt" => Some(node),
-        _ => {
-            for i in 0..node.child_count() {
-                if let Some(c) = node.child(i as u32)
-                    && let Some(found) = find_top_module(c)
-                {
-                    return Some(found);
-                }
+/// The logical value of an argument: RFC 7950 §6.1.3 string processing.
+///
+/// `raw` is the argument's source text (one unquoted word, or quoted fragments
+/// joined by `+`) and `column` is the character column of its first character.
+///
+/// Double-quoted strings are folded the way pyang folds them, which is the
+/// reference behaviour the corpus is checked against: trailing whitespace before
+/// a line break is dropped, the line break is kept, and the next line's
+/// indentation is stripped up to and including the column of the opening quote
+/// (excess indentation survives as spaces, tabs counting eight). A whitespace-only
+/// line is kept as written. `\n`, `\t`, `\"` and `\\` are escapes; any other
+/// backslash sequence is kept verbatim, because vendor modules rely on it.
+/// Single-quoted strings are copied verbatim, and `+` joins fragments.
+pub(crate) fn logical_argument(raw: &str, column: usize) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut col = column;
+
+    loop {
+        skip_ignorable(&chars, &mut i, &mut col);
+        if i >= chars.len() {
+            break;
+        }
+        match chars[i] {
+            '"' => fold_double_quoted(&chars, &mut i, &mut col, &mut out),
+            '\'' => copy_single_quoted(&chars, &mut i, &mut col, &mut out),
+            _ => copy_unquoted(&chars, &mut i, &mut col, &mut out),
+        }
+        skip_ignorable(&chars, &mut i, &mut col);
+        if i < chars.len() && chars[i] == '+' {
+            i += 1;
+            col += 1;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Skip whitespace and comments between fragments.
+fn skip_ignorable(chars: &[char], i: &mut usize, col: &mut usize) {
+    while *i < chars.len() {
+        if chars[*i] == '/' && *i + 1 < chars.len() && chars[*i + 1] == '/' {
+            while *i < chars.len() && chars[*i] != '\n' {
+                *i += 1;
+                *col += 1;
             }
-            None
+        } else if chars[*i] == '/' && *i + 1 < chars.len() && chars[*i + 1] == '*' {
+            *i += 2;
+            *col += 2;
+            while *i < chars.len() {
+                if chars[*i] == '*' && *i + 1 < chars.len() && chars[*i + 1] == '/' {
+                    *i += 2;
+                    *col += 2;
+                    break;
+                }
+                if chars[*i] == '\n' {
+                    *col = 0;
+                } else {
+                    *col += 1;
+                }
+                *i += 1;
+            }
+        } else if chars[*i].is_whitespace() {
+            if chars[*i] == '\n' {
+                *col = 0;
+            } else {
+                *col += 1;
+            }
+            *i += 1;
+        } else {
+            break;
         }
     }
 }
 
-/// CST statement kinds that carry only prose text (no schema semantics).
-fn is_text_statement_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "description_stmt" | "reference_stmt" | "organization_stmt" | "contact_stmt"
-    )
-}
-
-/// Byte ranges of every text-only statement in `node`'s subtree (for the
-/// text-light token filter).
-fn text_statement_ranges(node: Node) -> Vec<std::ops::Range<usize>> {
-    let mut out = Vec::new();
-    fn visit(n: Node, out: &mut Vec<std::ops::Range<usize>>) {
-        if is_text_statement_kind(n.kind()) {
-            out.push(n.start_byte()..n.end_byte());
+fn copy_single_quoted(chars: &[char], i: &mut usize, col: &mut usize, out: &mut String) {
+    *i += 1;
+    *col += 1;
+    while *i < chars.len() {
+        let c = chars[*i];
+        if c == '\'' {
+            *i += 1;
+            *col += 1;
             return;
         }
-        for i in 0..n.child_count() {
-            if let Some(c) = n.child(i as u32) {
-                visit(c, out);
-            }
-        }
-    }
-    visit(node, &mut out);
-    out
-}
-
-/// Direct CST children of `node`, in order.
-fn children_of(node: Node) -> Vec<Node> {
-    (0..node.child_count())
-        .filter_map(|i| node.child(i as u32))
-        .collect()
-}
-
-/// The statement fields that do not depend on how children were selected
-/// (kind, keyword span, argument, terminator) plus the already-built child
-/// statements.
-fn statement_parts(
-    node: Node,
-    children: &[Node],
-    text: &Text,
-    child_stmts: Vec<Statement>,
-) -> Statement {
-    let node_type = node.kind().to_string();
-    let kind = StatementKind::from_node_type(&node_type)
-        .unwrap_or(StatementKind::Unknown(node_type.clone()));
-
-    let keyword = {
-        let kw = format!("{}_keyword", node_type.trim_end_matches("_stmt"));
-        // Exact `<stmt>_keyword` first; fall back to any `*_keyword` child.
-        // The grammar reuses shared keyword rules for some statements (e.g.
-        // `deviate_add_stmt`/`uses_augment_stmt` both alias the plain
-        // `deviate`/`augment` keyword), so the exact name is not always present.
-        children
-            .iter()
-            .find(|c| c.kind() == kw)
-            .or_else(|| children.iter().find(|c| c.kind().ends_with("_keyword")))
-            .map(|c| c.start_byte()..c.end_byte())
-            .or_else(|| {
-                // Extension statements (`unknown_stmt`) have no `*_keyword`
-                // child; their head `prefix:name` acts as the keyword.
-                if node_type != "unknown_stmt" {
-                    return None;
-                }
-                let start = children.iter().find(|c| c.kind() == "prefix")?.start_byte();
-                let end = children
-                    .iter()
-                    .find(|c| c.kind() == "identifier")?
-                    .end_byte();
-                Some(start..end)
-            })
-    };
-
-    let arg = find_arg(node, children, text);
-    let end = statement_end(children);
-
-    Statement {
-        kind,
-        range: node.start_byte()..node.end_byte(),
-        keyword,
-        arg,
-        end,
-        children: child_stmts,
-    }
-}
-
-fn build_statement(node: Node, text: &Text, light: bool) -> Statement {
-    let children = children_of(node);
-    let child_stmts: Vec<Statement> = children
-        .iter()
-        .filter(|c| c.kind().ends_with("_stmt"))
-        .filter(|c| !(light && is_text_statement_kind(c.kind())))
-        .map(|c| build_statement(*c, text, light))
-        .collect();
-    statement_parts(node, &children, text, child_stmts)
-}
-
-/// CST statement kinds that live in a module/submodule header and are read by
-/// `yang::extract_header`.
-fn is_header_statement_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "namespace_stmt"
-            | "prefix_stmt"
-            | "belongs_to_stmt"
-            | "import_stmt"
-            | "include_stmt"
-            | "revision_stmt"
-    )
-}
-
-/// Header sub-statements: the `prefix`/`revision-date` bodies an `import`,
-/// `include` or `belongs-to` may carry.
-fn is_header_substatement_kind(kind: &str) -> bool {
-    matches!(kind, "prefix_stmt" | "revision_date_stmt")
-}
-
-/// Header-only build of the root statement: keep the module/submodule root
-/// and, of its children, only the header statements (`extract_header` reads
-/// name, prefix, namespace, belongs-to, imports, includes, revision), and of
-/// those only their `prefix`/`revision-date` sub-statements. The produced
-/// `Statement` shape is identical to [`build_statement`]'s, so header
-/// extraction sees exactly the same fields without building the whole tree.
-fn build_header_statement(node: Node, text: &Text) -> Statement {
-    let children = children_of(node);
-    let child_stmts: Vec<Statement> = children
-        .iter()
-        .filter(|c| c.kind().ends_with("_stmt") && is_header_statement_kind(c.kind()))
-        .map(|c| {
-            let sub = children_of(*c);
-            let sub_stmts: Vec<Statement> = sub
-                .iter()
-                .filter(|s| s.kind().ends_with("_stmt") && is_header_substatement_kind(s.kind()))
-                .map(|s| statement_parts(*s, &children_of(*s), text, Vec::new()))
-                .collect();
-            statement_parts(*c, &sub, text, sub_stmts)
-        })
-        .collect();
-    statement_parts(node, &children, text, child_stmts)
-}
-
-/// Walk the *direct* CST statement children of a module/submodule root and
-/// record top-level data-node, `rpc` and `notification` names ([`ParseMode::Summary`]).
-///
-/// Only the root's immediate `*_stmt` children are inspected: nothing deeper is
-/// built, so a summary parse stays close to a header-only parse in cost.
-fn scan_summary_names(root: Node, text: &Text) -> SummaryScan {
-    let mut out = SummaryScan::default();
-    for child in children_of(root) {
-        let kind = child.kind();
-        if !kind.ends_with("_stmt") {
-            continue;
-        }
-        match kind {
-            "container_stmt" | "leaf_stmt" | "leaf_list_stmt" | "list_stmt" | "anyxml_stmt"
-            | "anydata_stmt" => push_arg(&mut out.top_data, child, text),
-            "rpc_stmt" => push_arg(&mut out.rpcs, child, text),
-            "notification_stmt" => push_arg(&mut out.notifications, child, text),
-            "identity_stmt" => {
-                let Some(name) = arg_of(child, text) else {
-                    continue;
-                };
-                let base = children_of(child)
-                    .into_iter()
-                    .find(|c| c.kind() == "base_stmt")
-                    .and_then(|b| arg_of(b, text));
-                out.identities.push((name, base));
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
-/// The non-empty argument of a statement node, if any.
-fn arg_of(node: Node, text: &Text) -> Option<String> {
-    find_arg(node, &children_of(node), text)
-        .map(|a| a.name().to_string())
-        .filter(|n| !n.is_empty())
-}
-
-/// Push a statement's argument onto `bucket`, if it has a non-empty one.
-fn push_arg(bucket: &mut Vec<String>, node: Node, text: &Text) {
-    if let Some(name) = arg_of(node, text) {
-        bucket.push(name);
-    }
-}
-
-/// Recover how a statement terminates from its direct CST children.
-///
-/// The grammar emits the body braces `{`/`}` (for block statements) or the `;`
-/// as anonymous direct children of the `*_stmt` node. A statement whose parse
-/// did not recover a terminator (missing `;`/`}` on error) yields `None`.
-fn statement_end(children: &[Node]) -> Option<StatementEnd> {
-    let mut semi: Option<Range<usize>> = None;
-    let mut open: Option<Range<usize>> = None;
-    let mut close: Option<Range<usize>> = None;
-    for c in children {
-        if c.is_missing() || c.is_error() {
-            continue;
-        }
-        let span = c.start_byte()..c.end_byte();
-        match c.kind() {
-            ";" => semi = Some(span),
-            "{" => open = Some(span),
-            "}" => close = Some(span),
-            _ => {}
-        }
-    }
-    match (open, close) {
-        (Some(open), Some(close)) => Some(StatementEnd::Braces { open, close }),
-        (None, None) => semi.map(|semi| StatementEnd::Semicolon { semi }),
-        // Only one brace recovered: leave terminator unknown rather than guess.
-        _ => None,
-    }
-}
-
-/// Find the argument of a statement.
-///
-/// tree-sitter exposes the argument as the grammar `arg` field when declared;
-/// otherwise it is the child whose type ends in `_arg_str`.
-fn find_arg(node: Node, children: &[Node], text: &Text) -> Option<Argument> {
-    let arg_node = node
-        .child_by_field_name("arg")
-        .filter(|a| !a.is_missing() && !a.is_error())
-        .or_else(|| {
-            children
-                .iter()
-                .find(|c| c.kind().ends_with("_arg_str"))
-                .copied()
-        });
-    let arg_node = arg_node?;
-    let range = arg_node.start_byte()..arg_node.end_byte();
-    let raw = text.slice(range.clone());
-    let logical = logical_argument(raw);
-    Some(Argument { range, logical })
-}
-
-/// Reconstruct the *logical* argument text: strip surrounding quotes, join
-/// `+`-concatenated fragments, drop whitespace that lives *outside* quotes.
-///
-/// Quoting semantics follow RFC 7950 §6.1.3: **single-quoted** strings perform
-/// no escape processing (a backslash is an ordinary character), while
-/// **double-quoted** strings recognize the `\n` `\t` `\"` `\\` escapes.
-fn logical_argument(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' => {
-                // Single-quoted run: copy verbatim up to the closing quote;
-                // no escape processing (RFC 7950 §6.1.3).
-                for c2 in chars.by_ref() {
-                    if c2 == '\'' {
-                        break;
-                    }
-                    out.push(c2);
-                }
-            }
-            '"' => {
-                // Double-quoted run: recognize the YANG escape sequences.
-                while let Some(c2) = chars.next() {
-                    if c2 == '"' {
-                        break;
-                    }
-                    if c2 == '\\' {
-                        if let Some(e) = chars.next() {
-                            out.push(match e {
-                                'n' => '\n',
-                                't' => '\t',
-                                'r' => '\r',
-                                '"' => '"',
-                                '\'' => '\'',
-                                '\\' => '\\',
-                                _ => e,
-                            });
-                        }
-                    } else {
-                        out.push(c2);
-                    }
-                }
-            }
-            '+' => {
-                // String-concatenation operator (only meaningful between
-                // quoted fragments); drop it and surrounding whitespace.
-                while matches!(chars.peek(), Some(c) if c.is_whitespace()) {
-                    chars.next();
-                }
-            }
-            c if c.is_whitespace() => {}
-            c => out.push(c),
-        }
-    }
-    out.trim().to_string()
-}
-
-fn collect_errors(node: Node, text: &Text) -> Vec<ParseError> {
-    let mut out = Vec::new();
-    collect_errors_inner(node, text, &mut out);
-    out
-}
-
-fn collect_errors_inner(node: Node, text: &Text, out: &mut Vec<ParseError>) {
-    if node.is_error() || node.is_missing() {
-        let range = node.start_byte()..node.end_byte();
-        let what = if node.is_missing() {
-            "missing"
+        if c == '\n' {
+            *col = 0;
         } else {
-            "unexpected"
-        };
-        let snippet = text.slice(range.clone());
-        let detail = snippet.trim();
-        out.push(ParseError {
-            range,
-            message: if detail.is_empty() {
-                format!("parse error: {what} token")
+            *col += 1;
+        }
+        out.push(c);
+        *i += 1;
+    }
+}
+
+fn copy_unquoted(chars: &[char], i: &mut usize, col: &mut usize, out: &mut String) {
+    while *i < chars.len() {
+        let c = chars[*i];
+        let comment = c == '/' && *i + 1 < chars.len() && matches!(chars[*i + 1], '/' | '*');
+        if c.is_whitespace() || matches!(c, ';' | '{' | '}' | '"' | '\'') || comment {
+            return;
+        }
+        out.push(c);
+        *i += 1;
+        *col += 1;
+    }
+}
+
+/// Fold one double-quoted run (the opening quote is at `chars[*i]`, column
+/// `*col`), appending the logical text to `out`.
+fn fold_double_quoted(chars: &[char], i: &mut usize, col: &mut usize, out: &mut String) {
+    let indent_pos = *col;
+    *i += 1;
+    *col += 1;
+    let mut start = *i;
+    loop {
+        if *i >= chars.len() {
+            out.extend(chars[start..].iter());
+            return;
+        }
+        let c = chars[*i];
+        if c == '"' {
+            out.extend(chars[start..*i].iter());
+            *i += 1;
+            *col += 1;
+            return;
+        }
+        if c == '\\' {
+            let special = chars.get(*i + 1).and_then(|e| match e {
+                'n' => Some('\n'),
+                't' => Some('\t'),
+                '"' => Some('"'),
+                '\\' => Some('\\'),
+                _ => None,
+            });
+            if let Some(special) = special {
+                out.extend(chars[start..*i].iter());
+                out.push(special);
+                *i += 2;
+                *col += 2;
+                start = *i;
+                continue;
+            }
+            // Unknown escape: keep the backslash verbatim (lenient mode).
+            *i += 1;
+            *col += 1;
+            continue;
+        }
+        if c == '\n' {
+            // Strip trailing whitespace, keep the line break.
+            let mut j = *i;
+            while j > start && chars[j - 1].is_whitespace() {
+                j -= 1;
+            }
+            out.extend(chars[start..j].iter());
+            out.push('\n');
+            *i += 1;
+            *col = 0;
+            let line_start = *i;
+            let mut indent = 0usize;
+            while *i < chars.len()
+                && chars[*i].is_whitespace()
+                && chars[*i] != '\n'
+                && indent <= indent_pos
+            {
+                indent += if chars[*i] == '\t' { 8 } else { 1 };
+                *i += 1;
+            }
+            if *i >= chars.len() || chars[*i] == '\n' {
+                // Whitespace-only line (or end of input): pyang restarts the
+                // scan at the line start, so the line goes through the normal
+                // line-break handling below.
+                *i = line_start;
+                *col = 0;
+            } else if indent > indent_pos + 1 {
+                for _ in 0..(indent - indent_pos - 1) {
+                    out.push(' ');
+                }
+                *col = indent;
             } else {
-                format!("parse error: {what} {detail:?}")
-            },
-        });
-        return;
-    }
-    for i in 0..node.child_count() {
-        if let Some(c) = node.child(i as u32) {
-            collect_errors_inner(c, text, out);
+                *col = indent;
+            }
+            start = *i;
+            continue;
         }
+        *i += 1;
+        *col += 1;
     }
 }
 
-/// Collect every comment in document order.
-///
-/// Comments come from the grammar's `comment` rule (a `//` or `/* … */` token)
-/// and appear as nodes in the CST even though the derived [`Statement`] tree
-/// drops them. A full pre-order walk of the CST therefore yields every comment —
-/// inside blocks, between top-level statements, and outside the module
-/// entirely — exactly as the grammar (and so its string handling) sees them: a
-/// `//` inside a quoted argument is part of the string token, never a comment
-/// node.
-fn collect_comments(node: Node, text: &Text) -> Vec<Comment> {
-    let mut out = Vec::new();
-    collect_comments_inner(node, text, &mut out);
-    out
-}
-
-fn collect_comments_inner(node: Node, text: &Text, out: &mut Vec<Comment>) {
-    if node.kind() == "comment" {
-        let range = node.start_byte()..node.end_byte();
-        let raw = text.slice(range.clone());
-        let kind = if raw.starts_with("//") {
-            CommentKind::Line
-        } else {
-            CommentKind::Block
-        };
-        out.push(Comment {
-            range,
-            kind,
-            text: raw.to_string(),
-        });
-        return;
-    }
-    for i in 0..node.child_count() {
-        if let Some(c) = node.child(i as u32) {
-            collect_comments_inner(c, text, out);
-        }
-    }
-}
-
-/// Reserved words used as unquoted statement *arguments* (status/deviate/
-/// ordered-by/range-modifier values). Colored like keywords.
-const RESERVED_ARG_WORDS: &[&str] = &[
+pub(crate) const RESERVED_ARG_WORDS: &[&str] = &[
     "add",
     "current",
     "delete",
@@ -1015,212 +738,8 @@ const RESERVED_ARG_WORDS: &[&str] = &[
     "user",
 ];
 
-/// Collect every CST leaf as a raw lexical [`Token`], in source order.
-///
-/// This is the fine-grained stream the [`Statement`] tree drops: keywords,
-/// identifiers, quoted-string runs, numeric literals, `true`/`false`, the `+`
-/// concat operator, comments and punctuation. Whitespace is not a CST node, so
-/// it never appears; a `//` inside a quoted argument is part of the string
-/// token, never a comment (the grammar's own string handling).
-fn collect_tokens(node: Node, text: &Text) -> Vec<Token> {
-    let mut out = Vec::new();
-    collect_tokens_inner(node, text, &mut out);
-    out
-}
-
-fn collect_tokens_inner(node: Node, text: &Text, out: &mut Vec<Token>) {
-    if node.is_missing() {
-        return;
-    }
-    // A quoted run is one lexical unit (range includes the quotes); never
-    // descend into it — otherwise its inner tokens would look like identifiers
-    // or numbers and mis-color the string's content.
-    if node.kind() == "quoted_string" {
-        let range = node.start_byte()..node.end_byte();
-        if range.start == range.end {
-            return;
-        }
-        let raw = text.slice(range.clone());
-        out.push(Token {
-            kind: TokenKind::String,
-            range,
-            text: raw.to_string(),
-        });
-        return;
-    }
-    if node.child_count() == 0 {
-        if node.is_error() {
-            return;
-        }
-        let range = node.start_byte()..node.end_byte();
-        if range.start == range.end {
-            return;
-        }
-        let raw = text.slice(range.clone());
-        out.push(Token {
-            kind: classify_token(node.kind(), raw),
-            range,
-            text: raw.to_string(),
-        });
-        return;
-    }
-    for i in 0..node.child_count() {
-        if let Some(c) = node.child(i as u32) {
-            collect_tokens_inner(c, text, out);
-        }
-    }
-}
-
-/// Merge a recovered quoted-run / `+`-operator token unless an identical range
-/// is already present (the leaf walk usually produced the trailing fragments
-/// of a concatenated argument; only the missing pieces are added).
-///
-/// `seen` is the O(1) membership set of every token range already collected,
-/// built once by [`augment_quoted_fragments`], so recovery stays O(tokens +
-/// fragments) instead of re-scanning the token vector per fragment.
-fn push_fragment(
-    tokens: &mut Vec<Token>,
-    seen: &mut HashSet<(usize, usize)>,
-    kind: TokenKind,
-    start: usize,
-    end: usize,
-    text: &Text,
-) {
-    if start >= end {
-        return;
-    }
-    if !seen.insert((start, end)) {
-        return;
-    }
-    let raw = text.slice(start..end).to_string();
-    tokens.push(Token {
-        kind,
-        range: start..end,
-        text: raw,
-    });
-}
-
-/// Some quoted-string fragments are lexed by the grammar as *hidden* tokens
-/// that the CST-leaf walk above never sees (e.g. the leading fragment of a
-/// `namespace "…" + "…"` argument, whose first piece comes from a hidden
-/// `_uri_dq`-style token). Recover every quoted run and `+` concatenation
-/// operator inside each statement's argument span from the raw source text,
-/// skipping fragments the leaf walk already produced (identical ranges).
-/// Quoting follows RFC 7950 §6.1.3: single-quoted runs end at the next `'`;
-/// double-quoted runs honor backslash escapes; a `+` outside quotes is the
-/// concatenation operator.
-///
-/// Only called for parses that actually consume the token stream
-/// ([`ParseMode::Full`]): the catalog/header-only and text-light paths skip it
-/// entirely, and the membership check is an O(1) `HashSet` lookup.
-fn augment_quoted_fragments(root: &Option<Statement>, text: &Text, tokens: &mut Vec<Token>) {
-    let Some(root) = root else {
-        return;
-    };
-    // Ranges the CST-leaf walk already produced, so only missing pieces are
-    // added (one O(n) build instead of a linear scan per fragment).
-    let mut seen: HashSet<(usize, usize)> = tokens
-        .iter()
-        .map(|t| (t.range.start, t.range.end))
-        .collect();
-    for stmt in root.preorder() {
-        let Some(arg) = &stmt.arg else {
-            continue;
-        };
-        let raw = text.slice(arg.range.clone());
-        let mut i = 0usize;
-        while i < raw.len() {
-            let c = raw[i..].chars().next().unwrap();
-            let start = arg.range.start + i;
-            if c == '\'' || c == '"' {
-                let quote = c;
-                i += c.len_utf8();
-                let mut closed = None;
-                while i < raw.len() {
-                    let ch = raw[i..].chars().next().unwrap();
-                    if quote == '"' && ch == '\\' {
-                        // Escape: skip the escaped character.
-                        i += ch.len_utf8();
-                        if i < raw.len() {
-                            i += raw[i..].chars().next().unwrap().len_utf8();
-                        }
-                        continue;
-                    }
-                    i += ch.len_utf8();
-                    if ch == quote {
-                        closed = Some(i);
-                        break;
-                    }
-                }
-                let end = closed.unwrap_or(raw.len());
-                push_fragment(
-                    tokens,
-                    &mut seen,
-                    TokenKind::String,
-                    start,
-                    arg.range.start + end,
-                    text,
-                );
-                i = end;
-                continue;
-            }
-            if c == '+' {
-                i += c.len_utf8();
-                push_fragment(
-                    tokens,
-                    &mut seen,
-                    TokenKind::Operator,
-                    start,
-                    arg.range.start + i,
-                    text,
-                );
-                continue;
-            }
-            i += c.len_utf8();
-        }
-    }
-}
-
-/// Classify one CST leaf by its node kind (for anonymous leaves the kind *is*
-/// the literal text) with text fallbacks for numbers and quoted URI tokens.
-fn classify_token(kind: &str, text: &str) -> TokenKind {
-    match kind {
-        "comment" => TokenKind::Comment,
-        "identifier" => TokenKind::Identifier,
-        "integer_value" | "decimal_value" => TokenKind::Number,
-        "boolean" | "true" | "false" => TokenKind::Boolean,
-        "+" => TokenKind::Operator,
-        _ if kind.ends_with("_keyword") || RESERVED_ARG_WORDS.contains(&kind) => TokenKind::Keyword,
-        _ if is_quoted(text) => TokenKind::String,
-        _ if looks_like_number(kind) || looks_like_number(text) => TokenKind::Number,
-        _ => TokenKind::Other,
-    }
-}
-
-/// Does this raw leaf text look like a quoted string (quotes included)? Used
-/// for monolithic tokens such as the namespace URI scanner.
-fn is_quoted(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() >= 2
-        && ((b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\''))
-}
-
-/// Heuristic: does this string look like an unquoted numeric literal?
-fn looks_like_number(s: &str) -> bool {
-    let s = s
-        .strip_prefix('+')
-        .or_else(|| s.strip_prefix('-'))
-        .unwrap_or(s);
-    let (int_part, frac_part) = match s.split_once('.') {
-        Some((a, b)) => (a, Some(b)),
-        None => (s, None),
-    };
-    let digits = |x: &str| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit());
-    digits(int_part) && frac_part.map(digits).unwrap_or(true)
-}
-
 /// A token hit by a caret query.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenSpot {
     /// The caret is over (or inside the span of) a statement keyword.
     Keyword,
@@ -1260,21 +779,21 @@ mod tests {
 
     #[test]
     fn logical_argument_unquoted_identifier() {
-        assert_eq!(logical_argument("hostname"), "hostname");
+        assert_eq!(logical_argument("hostname", 0), "hostname");
     }
 
     #[test]
     fn logical_argument_strips_quotes() {
-        assert_eq!(logical_argument("\"urn:simple\""), "urn:simple");
-        assert_eq!(logical_argument("'urn:single'"), "urn:single");
+        assert_eq!(logical_argument("\"urn:simple\"", 0), "urn:simple");
+        assert_eq!(logical_argument("'urn:single'", 0), "urn:single");
     }
 
     /// Arguments may be split across `+`-concatenated quoted fragments; the
     /// logical argument is the joined text.
     #[test]
     fn logical_argument_joins_concatenated_fragments() {
-        assert_eq!(logical_argument("\"/a:b\" + \"/c:d\""), "/a:b/c:d");
-        assert_eq!(logical_argument("\"abc\"+\"def\""), "abcdef");
+        assert_eq!(logical_argument("\"/a:b\" + \"/c:d\"", 0), "/a:b/c:d");
+        assert_eq!(logical_argument("\"abc\"+\"def\"", 0), "abcdef");
     }
 
     #[test]
@@ -1304,9 +823,47 @@ mod tests {
         );
     }
 
+    /// RFC 7950 §6.1.3 folding, checked against pyang: a multi-line
+    /// double-quoted string strips the next line's indentation up to the
+    /// column of its opening quote, keeps the line break, drops trailing
+    /// whitespace and keeps a blank line as written.
+    #[test]
+    fn logical_argument_folds_multi_line_strings_like_pyang() {
+        // The quote sits at column 14 (`  description "`).
+        assert_eq!(
+            logical_argument("\"alpha\n               beta\"", 14),
+            "alpha\nbeta"
+        );
+        assert_eq!(
+            logical_argument("\"alpha\n         beta\"", 14),
+            "alpha\nbeta"
+        );
+        assert_eq!(
+            logical_argument("\"alpha\n\n               beta\"", 14),
+            "alpha\n\nbeta"
+        );
+        // Trailing whitespace before the line break is dropped.
+        assert_eq!(
+            logical_argument("\"alpha   \n               beta\"", 14),
+            "alpha\nbeta"
+        );
+        // Tabs count eight columns; the excess survives as spaces.
+        assert_eq!(logical_argument("\"alpha\n\t\tbeta\"", 14), "alpha\n beta");
+        // Single-quoted strings are never folded.
+        assert_eq!(
+            logical_argument("'alpha\n               beta'", 14),
+            "alpha\n               beta"
+        );
+        // Each concatenated fragment folds by its own opening quote column.
+        assert_eq!(
+            logical_argument("\"alpha\n  beta\" + \"gamma\n  delta\"", 14),
+            "alpha\nbetagamma\ndelta"
+        );
+    }
+
     #[test]
     fn logical_argument_keeps_plus_inside_quotes() {
-        assert_eq!(logical_argument("\"C++ rocks\""), "C++ rocks");
+        assert_eq!(logical_argument("\"C++ rocks\"", 0), "C++ rocks");
     }
 
     /// RFC 7950 §6.1.3: single-quoted strings perform no escape processing, so
@@ -1314,26 +871,29 @@ mod tests {
     /// regexes of ietf `pattern` statements).
     #[test]
     fn logical_argument_single_quoted_keeps_backslash() {
-        assert_eq!(logical_argument(r"'a\.b'"), r"a\.b");
-        assert_eq!(logical_argument(r"'\d+'"), r"\d+");
+        assert_eq!(logical_argument(r"'a\.b'", 0), r"a\.b");
+        assert_eq!(logical_argument(r"'\d+'", 0), r"\d+");
     }
 
     #[test]
     fn logical_argument_single_quoted_backslash_n_is_literal() {
         // `\n` in a single-quoted string is two literal characters, not a newline.
-        assert_eq!(logical_argument(r"'a\nb'"), r"a\nb");
+        assert_eq!(logical_argument(r"'a\nb'", 0), r"a\nb");
     }
 
     #[test]
     fn logical_argument_double_quoted_processes_escapes() {
         // Double-quoted strings recognize \n \t \" \\ (RFC 7950 §6.1.3).
-        assert_eq!(logical_argument("\"a\\nb\\t\\\"c\\\\d\""), "a\nb\t\"c\\d");
+        assert_eq!(
+            logical_argument("\"a\\nb\\t\\\"c\\\\d\"", 0),
+            "a\nb\t\"c\\d"
+        );
     }
 
     /// Escape handling is per fragment: `+`-concatenated pieces keep their own
     /// quoting style.
     #[test]
     fn logical_argument_escape_style_is_per_fragment() {
-        assert_eq!(logical_argument("'a\\b' + \"c\\nd\""), "a\\bc\nd");
+        assert_eq!(logical_argument("'a\\b' + \"c\\nd\"", 0), "a\\bc\nd");
     }
 }

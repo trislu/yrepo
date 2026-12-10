@@ -4,7 +4,6 @@
 //! (tree-sitter) and by every range/`Location`. Row/column conversions are
 //! provided on demand for LSP-style queries.
 
-use std::ops::Range;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -48,11 +47,5 @@ impl Text {
             byte += ch.len_utf8();
         }
         Some(byte)
-    }
-
-    pub fn slice(&self, range: Range<usize>) -> &str {
-        let start = range.start.min(self.source.len());
-        let end = range.end.min(self.source.len()).max(start);
-        &self.source[start..end]
     }
 }

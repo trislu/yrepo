@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Multi-line double-quoted arguments fold per RFC 7950 §6.1.3.** The old
+  argument reader kept the indentation of continuation lines, so every
+  multi-line `description`/`contact`/`reference` carried the source indentation
+  in its value (e.g. nine extra spaces before each line). Folding now matches
+  pyang: strip the next line's indentation up to the opening quote's column,
+  keep the line break, drop trailing whitespace, keep blank lines and
+  single-quoted runs unchanged, and fold each `+` fragment by its own column.
+  Found by a new pyang cross-check (`scripts/pyang/`), which compares the whole
+  statement tree against the reference implementation: 826 corpus files, zero
+  differences after the fix.
+
+### Changed
+
+- **Tree-sitter is gone.** YANG documents are parsed by a hand-written scanner
+  plus a recursive-descent statement parser (`src/hand/`), so `tree-sitter` and
+  `tree-sitter-yang` are no longer dependencies. `ParsedDoc` keeps the same
+  shape (statement tree, comments, token stream, parse errors), and every
+  language-server view is unchanged except where the grammar was wrong:
+  `min-elements`/`max-elements` arguments are now recorded (the schema bound and
+  its highlight were previously lost), `config "true"`-style quoted booleans keep
+  their value, and vendor-extension bodies parse into statements.
+- **Bounded parse recovery.** One malformed statement now produces one
+  `parse-error` and resynchronises at the next `;` or `}` at the same level, so
+  it no longer takes the module header or the rest of the file with it. Files
+  that used to collapse into a whole-document parse error now report local
+  errors (and no longer trip the `not-a-yang-document` fallback).
+- Parsing is faster: the 629-file diagnostic corpus parses in ~0.04 s instead of
+  ~0.49 s (`examples/inspect`, release, single-threaded).
+
 ## [0.7.3] - 2026-09-17
 
 ### Changed

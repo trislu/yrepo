@@ -17,8 +17,6 @@ rust-version = "1.90"
 name = "yrepo"
 
 [dependencies]
-tree-sitter = "0.26"
-tree-sitter-yang = "0.4.1"
 rayon = { version = "1.10", optional = true }
 
 [features]

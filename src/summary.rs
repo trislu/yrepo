@@ -277,7 +277,7 @@ impl SummaryIndex {
                 let ra = a.summary.revision.clone().unwrap_or_default();
                 let rb = b.summary.revision.clone().unwrap_or_default();
                 ra.cmp(&rb)
-                    .then_with(|| b.meta.parse_ok.cmp(&a.meta.parse_ok))
+                    .then_with(|| a.meta.parse_ok.cmp(&b.meta.parse_ok))
             })
             .map(|i| &self.entries[i].summary)
     }

@@ -29,6 +29,7 @@ mod compile;
 mod diag;
 mod fragment;
 mod grouping_topo;
+mod hand;
 mod library;
 mod refidx;
 mod schema;
